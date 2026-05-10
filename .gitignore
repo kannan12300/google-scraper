@@ -1,0 +1,50 @@
+# Python
+__pycache__/
+*.py[cod]
+*.pyo
+*.pyd
+.Python
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+build/
+dist/
+*.egg-info/
+
+# Virtual environments
+.venv/
+venv/
+env/
+ENV/
+
+# Environment and secrets
+.env
+.env.*
+!.env.example
+
+# FastAPI / local server
+*.log
+logs/
+tmp/
+temp/
+
+# Playwright
+playwright-report/
+test-results/
+.playwright/
+
+# Local scraper output
+data/
+preview_*.txt
+
+# Pytest scratch folders from sandboxed runs
+pytest-cache-files-*/
+pytest_tmp/
+
+# OS / editor
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
