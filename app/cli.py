@@ -4,6 +4,7 @@ import argparse
 import asyncio
 import sys
 
+from app.data_repo.publisher import publish_trends_data
 from app.scrapers.google_trends_browser import collect_google_trends_browser
 from app.scrapers.google_trends_global import collect_google_trends_global, parse_regions_arg
 
@@ -47,6 +48,20 @@ def build_parser() -> argparse.ArgumentParser:
         choices=("none", "browser_use"),
         default=None,
         help="Optional recovery agent. Defaults to env configuration and is disabled unless requested.",
+    )
+    publish_data = subparsers.add_parser(
+        "publish-trends-data",
+        help="Publish clean Google Trends outputs to the separate scraped-data repository.",
+    )
+    publish_data.add_argument(
+        "--push",
+        action="store_true",
+        help="Push the data repository after committing. No push happens unless this flag is present.",
+    )
+    publish_data.add_argument(
+        "--message",
+        default="data: update Google Trends snapshot",
+        help="Commit message for the data repository.",
     )
 
     return parser
@@ -105,6 +120,21 @@ async def _run_async(args: argparse.Namespace) -> int:
         print(f"Regions completed: {result.regions_completed}")
         print(f"Regions failed: {result.regions_failed}")
         return 0 if result.regions_completed > 0 else 1
+
+    if args.command == "publish-trends-data":
+        result = publish_trends_data(push=args.push, message=args.message)
+
+        print(f"Data repo path: {result.repo_path}")
+        print("Files copied:")
+        for path in result.copied_files:
+            print(f"- {path}")
+        for message in result.messages:
+            print(message)
+        print(f"Committed: {result.committed}")
+        print(f"Pushed: {result.pushed}")
+        print("Final data repo git status:")
+        print(result.git_status.rstrip() or "(clean)")
+        return 0
 
     raise ValueError(f"Unknown command: {args.command}")
 

@@ -92,6 +92,28 @@ Additional browser resilience options:
 GOOGLE_TRENDS_HEADLESS=true
 GOOGLE_TRENDS_PERSISTENT_CONTEXT=true
 GOOGLE_TRENDS_STORAGE_STATE=data/google_trends_storage_state.json
+DATA_REPO_URL=https://github.com/kannan12300/scraped-data.git
+DATA_REPO_LOCAL_PATH=../scraped-data
 ```
 
 The Browser Use layer must not parse screenshots, visually extract trend text, or replace the network capture/parser pipeline. Normal operation does not require an OpenAI API key.
+
+## Publishing Clean Data
+
+Scraper code stays in this project. Clean outputs can be published to the separate public data repository:
+
+```bash
+python -m app.cli publish-trends-data
+python -m app.cli publish-trends-data --message "data: update Google Trends snapshot"
+python -m app.cli publish-trends-data --push
+```
+
+The publisher clones or pulls `DATA_REPO_URL` into `DATA_REPO_LOCAL_PATH`, then copies only clean outputs:
+
+```text
+data/google_trends_normalized/ -> google-trends/normalized/{REGION}/latest.json
+data/google_trends_exports/    -> google-trends/exports/
+data/indexes/                  -> google-trends/indexes/
+```
+
+Raw browser captures, cookies, local sessions, and `.env` files are not copied. Pushing requires `--push`; local data repo commits are created without pushing by default.
