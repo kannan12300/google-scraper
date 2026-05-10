@@ -51,6 +51,9 @@ def test_publish_refuses_empty_normalized_folder() -> None:
         repo_url=str(data_repo),
         repo_local_path=data_repo,
         normalized_source=root / "empty-normalized",
+        daily_source=root / "daily",
+        weekly_source=root / "weekly",
+        monthly_source=root / "monthly",
         exports_source=root / "exports",
         indexes_source=root / "indexes",
     )
@@ -67,6 +70,9 @@ def test_publish_copies_clean_outputs_and_commits_without_push() -> None:
     normalized = root / "normalized"
     exports = root / "exports"
     indexes = root / "indexes"
+    daily = root / "daily"
+    weekly = root / "weekly"
+    monthly = root / "monthly"
     raw = root / "google_trends_captured"
 
     (normalized / "IN").mkdir(parents=True)
@@ -78,6 +84,13 @@ def test_publish_copies_clean_outputs_and_commits_without_push() -> None:
     (exports / "latest_global.csv").write_text("keyword,region\ntrend,IN\n", encoding="utf-8")
     indexes.mkdir(parents=True)
     (indexes / "latest_global.json").write_text(json.dumps({"regions": ["IN"]}), encoding="utf-8")
+    daily.mkdir(parents=True)
+    (daily / "latest.json").write_text(json.dumps({"date": "2026-05-10"}), encoding="utf-8")
+    (daily / "2026-05-10.json").write_text(json.dumps({"date": "2026-05-10"}), encoding="utf-8")
+    weekly.mkdir(parents=True)
+    (weekly / "latest.json").write_text(json.dumps({"week": "2026-20"}), encoding="utf-8")
+    monthly.mkdir(parents=True)
+    (monthly / "latest.json").write_text(json.dumps({"month": "2026-05"}), encoding="utf-8")
     raw.mkdir(parents=True)
     (raw / "response_001.txt").write_text("raw", encoding="utf-8")
 
@@ -85,6 +98,9 @@ def test_publish_copies_clean_outputs_and_commits_without_push() -> None:
         repo_url=str(data_repo),
         repo_local_path=data_repo,
         normalized_source=normalized,
+        daily_source=daily,
+        weekly_source=weekly,
+        monthly_source=monthly,
         exports_source=exports,
         indexes_source=indexes,
     )
@@ -92,10 +108,14 @@ def test_publish_copies_clean_outputs_and_commits_without_push() -> None:
     result = publish_trends_data(config=config, message="data: test update")
 
     assert (data_repo / "README.md").read_text(encoding="utf-8") == DATA_REPO_README
-    assert (data_repo / "google-trends" / "normalized" / "IN" / "latest.json").exists()
-    assert (data_repo / "google-trends" / "exports" / "latest_global.csv").exists()
-    assert (data_repo / "google-trends" / "indexes" / "latest_global.json").exists()
-    assert not (data_repo / "google-trends" / "captured").exists()
+    base = data_repo / "google-scraper" / "google-trends"
+    assert (base / "regions" / "IN" / "latest.json").exists()
+    assert (base / "daily-trends" / "latest.json").exists()
+    assert (base / "weekly-trends" / "latest.json").exists()
+    assert (base / "monthly-trends" / "latest.json").exists()
+    assert (base / "exports" / "latest_global.csv").exists()
+    assert (base / "indexes" / "latest_global.json").exists()
+    assert not (base / "captured").exists()
     assert result.committed is True
     assert result.pushed is False
     assert result.git_status == ""

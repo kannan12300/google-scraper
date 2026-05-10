@@ -45,7 +45,24 @@ python -m app.cli collect-google-trends-global --limit 10
 Global collection runs one country at a time by default, waits 8-20 seconds between countries, continues when one region fails, and writes normalized i0OFE parser output to:
 
 ```text
-data/google_trends_normalized/{REGION}/{timestamp}.json
+data/google_trends_normalized/{REGION}/latest.json
+```
+
+Build daily, weekly, monthly, export, and index files:
+
+```bash
+python -m app.cli build-google-trends-daily
+python -m app.cli build-google-trends-weekly
+python -m app.cli build-google-trends-monthly
+python -m app.cli build-google-trends-all
+```
+
+Manual daily pipeline:
+
+```bash
+python -m app.cli collect-google-trends-global
+python -m app.cli build-google-trends-all
+python -m app.cli publish-trends-data --push --message "data: update Google Trends"
 ```
 
 ## Hybrid Recovery Architecture
@@ -111,9 +128,37 @@ python -m app.cli publish-trends-data --push
 The publisher clones or pulls `DATA_REPO_URL` into `DATA_REPO_LOCAL_PATH`, then copies only clean outputs:
 
 ```text
-data/google_trends_normalized/ -> google-trends/normalized/{REGION}/latest.json
-data/google_trends_exports/    -> google-trends/exports/
-data/indexes/                  -> google-trends/indexes/
+data/google_trends_daily/      -> google-scraper/google-trends/daily-trends/
+data/google_trends_weekly/     -> google-scraper/google-trends/weekly-trends/
+data/google_trends_monthly/    -> google-scraper/google-trends/monthly-trends/
+data/google_trends_normalized/ -> google-scraper/google-trends/regions/{REGION}/latest.json
+data/google_trends_exports/    -> google-scraper/google-trends/exports/
+data/indexes/                  -> google-scraper/google-trends/indexes/
 ```
 
 Raw browser captures, cookies, local sessions, and `.env` files are not copied. Pushing requires `--push`; local data repo commits are created without pushing by default.
+
+Published data repo structure:
+
+```text
+google-scraper/
+  google-trends/
+    daily-trends/
+      latest.json
+      YYYY-MM-DD.json
+    weekly-trends/
+      latest.json
+      YYYY-WW.json
+    monthly-trends/
+      latest.json
+      YYYY-MM.json
+    regions/
+      IN/latest.json
+      US/latest.json
+      AE/latest.json
+    exports/
+      latest_global.csv
+      latest_global_ai.jsonl
+    indexes/
+      latest_global.json
+```

@@ -1,0 +1,45 @@
+name: Daily Google Trends Pipeline
+
+on:
+  schedule:
+    - cron: "15 2 * * *"
+  workflow_dispatch:
+
+jobs:
+  collect-and-publish:
+    runs-on: ubuntu-latest
+    timeout-minutes: 360
+    env:
+      GOOGLE_TRENDS_HEADLESS: "true"
+      GOOGLE_TRENDS_AGENT_ENABLED: "false"
+      DATA_REPO_LOCAL_PATH: "../scraped-data"
+      DATA_REPO_URL: "https://x-access-token:${{ secrets.DATA_REPO_TOKEN }}@github.com/kannan12300/scraped-data.git"
+
+    steps:
+      - name: Checkout scraper
+        uses: actions/checkout@v4
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install dependencies
+        run: python -m pip install -r requirements.txt
+
+      - name: Install Playwright Chromium
+        run: python -m playwright install chromium
+
+      - name: Configure git author
+        run: |
+          git config --global user.name "github-actions[bot]"
+          git config --global user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+      - name: Collect global Google Trends
+        run: python -m app.cli collect-google-trends-global
+
+      - name: Build Google Trends data products
+        run: python -m app.cli build-google-trends-all
+
+      - name: Publish data repo
+        run: python -m app.cli publish-trends-data --push --message "data: update Google Trends"

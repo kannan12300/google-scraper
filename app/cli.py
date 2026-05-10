@@ -7,6 +7,12 @@ import sys
 from app.data_repo.publisher import publish_trends_data
 from app.scrapers.google_trends_browser import collect_google_trends_browser
 from app.scrapers.google_trends_global import collect_google_trends_global, parse_regions_arg
+from app.scrapers.google_trends_pipeline import (
+    build_google_trends_all,
+    build_google_trends_daily,
+    build_google_trends_monthly,
+    build_google_trends_weekly,
+)
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -62,6 +68,13 @@ def build_parser() -> argparse.ArgumentParser:
         "--message",
         default="data: update Google Trends snapshot",
         help="Commit message for the data repository.",
+    )
+    subparsers.add_parser("build-google-trends-daily", help="Build daily Google Trends aggregate files.")
+    subparsers.add_parser("build-google-trends-weekly", help="Build weekly Google Trends aggregate files.")
+    subparsers.add_parser("build-google-trends-monthly", help="Build monthly Google Trends aggregate files.")
+    subparsers.add_parser(
+        "build-google-trends-all",
+        help="Build daily, weekly, monthly, exports, and indexes.",
     )
 
     return parser
@@ -134,6 +147,36 @@ async def _run_async(args: argparse.Namespace) -> int:
         print(f"Pushed: {result.pushed}")
         print("Final data repo git status:")
         print(result.git_status.rstrip() or "(clean)")
+        return 0
+
+    if args.command == "build-google-trends-daily":
+        path, payload = build_google_trends_daily()
+        print(f"Daily trends path: {path}")
+        print(f"Regions: {payload['region_count']}")
+        print(f"Total trends: {payload['total_trends']}")
+        return 0
+
+    if args.command == "build-google-trends-weekly":
+        path, payload = build_google_trends_weekly()
+        print(f"Weekly trends path: {path}")
+        print(f"Total trends: {payload['total_trends']}")
+        return 0
+
+    if args.command == "build-google-trends-monthly":
+        path, payload = build_google_trends_monthly()
+        print(f"Monthly trends path: {path}")
+        print(f"Total trends: {payload['total_trends']}")
+        return 0
+
+    if args.command == "build-google-trends-all":
+        result = build_google_trends_all()
+        print(f"Daily trends path: {result.daily_path}")
+        print(f"Weekly trends path: {result.weekly_path}")
+        print(f"Monthly trends path: {result.monthly_path}")
+        print(f"CSV export path: {result.csv_path}")
+        print(f"AI JSONL export path: {result.jsonl_path}")
+        print(f"Index path: {result.index_path}")
+        print(f"Total trends: {result.total_trends}")
         return 0
 
     raise ValueError(f"Unknown command: {args.command}")

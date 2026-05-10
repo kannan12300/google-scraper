@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import os
+import json
 import shutil
 import subprocess
 from dataclasses import dataclass, field
@@ -10,6 +11,9 @@ from pathlib import Path
 DEFAULT_DATA_REPO_URL = "https://github.com/kannan12300/scraped-data.git"
 DEFAULT_DATA_REPO_LOCAL_PATH = Path("../scraped-data")
 DEFAULT_NORMALIZED_SOURCE = Path("data/google_trends_normalized")
+DEFAULT_DAILY_SOURCE = Path("data/google_trends_daily")
+DEFAULT_WEEKLY_SOURCE = Path("data/google_trends_weekly")
+DEFAULT_MONTHLY_SOURCE = Path("data/google_trends_monthly")
 DEFAULT_EXPORTS_SOURCE = Path("data/google_trends_exports")
 DEFAULT_INDEXES_SOURCE = Path("data/indexes")
 DATA_REPO_README = """# Scraped Trend Data
@@ -20,9 +24,13 @@ Raw browser captures are excluded. Cookies, local sessions, `.env` files, and sc
 
 Other CLIs and downstream tools should read:
 
-- `google-trends/indexes/latest_global.json`
-- `google-trends/exports/latest_global.csv`
-- `google-trends/normalized/{REGION}/latest.json`
+- `google-scraper/google-trends/indexes/latest_global.json`
+- `google-scraper/google-trends/exports/latest_global.csv`
+- `google-scraper/google-trends/exports/latest_global_ai.jsonl`
+- `google-scraper/google-trends/daily-trends/latest.json`
+- `google-scraper/google-trends/weekly-trends/latest.json`
+- `google-scraper/google-trends/monthly-trends/latest.json`
+- `google-scraper/google-trends/regions/{REGION}/latest.json`
 """
 
 
@@ -31,6 +39,9 @@ class PublisherConfig:
     repo_url: str = DEFAULT_DATA_REPO_URL
     repo_local_path: Path = DEFAULT_DATA_REPO_LOCAL_PATH
     normalized_source: Path = DEFAULT_NORMALIZED_SOURCE
+    daily_source: Path = DEFAULT_DAILY_SOURCE
+    weekly_source: Path = DEFAULT_WEEKLY_SOURCE
+    monthly_source: Path = DEFAULT_MONTHLY_SOURCE
     exports_source: Path = DEFAULT_EXPORTS_SOURCE
     indexes_source: Path = DEFAULT_INDEXES_SOURCE
 
@@ -106,7 +117,16 @@ def _latest_json_file(region_dir: Path) -> Path | None:
 def normalized_source_has_data(normalized_source: Path) -> bool:
     if not normalized_source.exists():
         return False
-    return any(_is_json_file(path) for path in normalized_source.rglob("*.json"))
+    for path in normalized_source.rglob("*.json"):
+        if not _is_json_file(path):
+            continue
+        try:
+            payload = json.loads(path.read_text(encoding="utf-8"))
+        except Exception:
+            continue
+        if isinstance(payload, list) and payload:
+            return True
+    return False
 
 
 def copy_normalized_data(source: Path, destination: Path) -> list[Path]:
@@ -167,12 +187,15 @@ def publish_trends_data(
     if readme_created:
         copied_files.append(repo_path / "README.md")
 
-    google_trends_dir = repo_path / "google-trends"
-    copied_files.extend(copy_normalized_data(config.normalized_source, google_trends_dir / "normalized"))
+    google_trends_dir = repo_path / "google-scraper" / "google-trends"
+    copied_files.extend(copy_tree_files(config.daily_source, google_trends_dir / "daily-trends"))
+    copied_files.extend(copy_tree_files(config.weekly_source, google_trends_dir / "weekly-trends"))
+    copied_files.extend(copy_tree_files(config.monthly_source, google_trends_dir / "monthly-trends"))
+    copied_files.extend(copy_normalized_data(config.normalized_source, google_trends_dir / "regions"))
     copied_files.extend(copy_tree_files(config.exports_source, google_trends_dir / "exports"))
     copied_files.extend(copy_tree_files(config.indexes_source, google_trends_dir / "indexes"))
 
-    run_git(["add", "README.md", "google-trends"], cwd=repo_path)
+    run_git(["add", "README.md", "google-scraper"], cwd=repo_path)
     diff_result = run_git(["diff", "--cached", "--quiet"], cwd=repo_path, check=False)
     committed = diff_result.returncode != 0
     if committed:
