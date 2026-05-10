@@ -29,6 +29,25 @@ Captured useful responses are saved under:
 data/google_trends_captured/{region}/{timestamp}/
 ```
 
+Run global collection across the default region list:
+
+```bash
+python -m app.cli collect-google-trends-global
+```
+
+Limit or override regions:
+
+```bash
+python -m app.cli collect-google-trends-global --regions IN,US,AE,GB
+python -m app.cli collect-google-trends-global --limit 10
+```
+
+Global collection runs one country at a time by default, waits 8-20 seconds between countries, continues when one region fails, and writes normalized i0OFE parser output to:
+
+```text
+data/google_trends_normalized/{REGION}/{timestamp}.json
+```
+
 ## Hybrid Recovery Architecture
 
 ```text

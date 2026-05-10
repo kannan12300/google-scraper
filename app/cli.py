@@ -5,6 +5,7 @@ import asyncio
 import sys
 
 from app.scrapers.google_trends_browser import collect_google_trends_browser
+from app.scrapers.google_trends_global import collect_google_trends_global, parse_regions_arg
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -21,6 +22,27 @@ def build_parser() -> argparse.ArgumentParser:
         help="Google Trends geo region code, for example IN or US.",
     )
     trends_browser.add_argument(
+        "--agent",
+        choices=("none", "browser_use"),
+        default=None,
+        help="Optional recovery agent. Defaults to env configuration and is disabled unless requested.",
+    )
+    trends_global = subparsers.add_parser(
+        "collect-google-trends-global",
+        help="Collect Google Trends captures and normalized output across global regions.",
+    )
+    trends_global.add_argument(
+        "--regions",
+        default=None,
+        help="Comma-separated region override, for example IN,US,AE,GB.",
+    )
+    trends_global.add_argument(
+        "--limit",
+        type=int,
+        default=None,
+        help="Limit the number of regions collected from the selected list.",
+    )
+    trends_global.add_argument(
         "--agent",
         choices=("none", "browser_use"),
         default=None,
@@ -56,6 +78,33 @@ async def _run_async(args: argparse.Namespace) -> int:
                 print(f"- {error}")
 
         return 0 if result.useful_responses_saved > 0 else 1
+
+    if args.command == "collect-google-trends-global":
+        regions = parse_regions_arg(args.regions)
+        result = await collect_google_trends_global(
+            regions=regions,
+            limit=args.limit,
+            agent_mode=args.agent,
+        )
+
+        print(f"Regions requested: {', '.join(result.regions_requested)}")
+        for region_result in result.results:
+            status = "success" if region_result.success else "failed"
+            print(
+                f"{region_result.region}: {status}; "
+                f"useful={region_result.useful_responses_saved}; "
+                f"i0OFE={region_result.i0ofe_payload_found}; "
+                f"normalized={region_result.normalized_count}; "
+                f"capture_dir={region_result.capture_dir}; "
+                f"normalized_path={region_result.normalized_path}"
+            )
+            for error in region_result.errors:
+                if "[PLAYWRIGHT_CAPTURE]" in error or "[PARSER]" in error or "[RECOVERY_MODE]" in error:
+                    print(f"- {error}")
+
+        print(f"Regions completed: {result.regions_completed}")
+        print(f"Regions failed: {result.regions_failed}")
+        return 0 if result.regions_completed > 0 else 1
 
     raise ValueError(f"Unknown command: {args.command}")
 

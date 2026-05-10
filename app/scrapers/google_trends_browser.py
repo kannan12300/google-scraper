@@ -4,6 +4,7 @@ import asyncio
 import json
 import os
 import random
+import re
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
@@ -46,6 +47,10 @@ TREND_OBJECT_KEYS = {
     "rankedList",
     "articles",
 }
+KEYWORD_KEYS = ("keyword", "query", "title", "name")
+START_KEYS = ("started_at_unix", "startTime", "startedAt", "startTimeUnix", "started")
+END_KEYS = ("ended_at_unix", "endTime", "endedAt", "endTimeUnix", "ended")
+SEARCH_VOLUME_KEYS = ("search_volume", "searchVolume", "formattedTraffic", "traffic")
 
 
 @dataclass(frozen=True)
@@ -186,6 +191,250 @@ def parse_captured_google_trends_payload(text: str) -> list[dict]:
         return found
 
     return found
+
+
+def _json_loads_best_effort(text: str) -> Any:
+    return json.loads(strip_xssi_prefix(text))
+
+
+def _walk_values(value: Any) -> list[Any]:
+    values: list[Any] = []
+    seen: set[int] = set()
+
+    def walk(item: Any) -> None:
+        if isinstance(item, (dict, list)):
+            item_id = id(item)
+            if item_id in seen:
+                return
+            seen.add(item_id)
+        values.append(item)
+        if isinstance(item, dict):
+            for child in item.values():
+                walk(child)
+        elif isinstance(item, list):
+            for child in item:
+                walk(child)
+
+    walk(value)
+    return values
+
+
+def _extract_json_string_payloads(value: Any) -> list[Any]:
+    payloads: list[Any] = []
+    for item in _walk_values(value):
+        if not isinstance(item, str):
+            continue
+        candidate = item.strip()
+        if not candidate or not any(marker.lower() in candidate.lower() for marker in USEFUL_MARKERS):
+            continue
+        if not (candidate.startswith("{") or candidate.startswith("[")):
+            continue
+        try:
+            payloads.append(json.loads(candidate))
+        except Exception:
+            continue
+    return payloads
+
+
+def _candidate_json_fragments(text: str) -> list[str]:
+    cleaned = strip_xssi_prefix(text).strip()
+    fragments = [cleaned]
+    for match in re.finditer(r"(\{.*?\}|\[.*?\])", cleaned, flags=re.DOTALL):
+        fragment = match.group(1)
+        if "i0OFE" in fragment or "trend" in fragment.lower():
+            fragments.append(fragment)
+    return fragments[:25]
+
+
+def _first_present(value: dict[str, Any], keys: tuple[str, ...]) -> Any:
+    for key in keys:
+        if key in value:
+            return value[key]
+    lower_map = {str(key).lower(): item for key, item in value.items()}
+    for key in keys:
+        if key.lower() in lower_map:
+            return lower_map[key.lower()]
+    return None
+
+
+def _text_from_value(value: Any) -> str | None:
+    if value is None:
+        return None
+    if isinstance(value, str):
+        return value.strip() or None
+    if isinstance(value, (int, float)):
+        return str(value)
+    if isinstance(value, dict):
+        for key in ("query", "keyword", "title", "name", "text"):
+            text = _text_from_value(value.get(key))
+            if text:
+                return text
+    return None
+
+
+def _int_from_value(value: Any) -> int | None:
+    if value is None:
+        return None
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        return value
+    if isinstance(value, float):
+        return int(value)
+    if isinstance(value, str):
+        digits = re.sub(r"[^\d]", "", value)
+        return int(digits) if digits else None
+    return None
+
+
+def _list_texts(value: Any) -> list[str]:
+    if value is None:
+        return []
+    if isinstance(value, str):
+        return [value] if value else []
+    if isinstance(value, dict):
+        text = _text_from_value(value)
+        return [text] if text else []
+    if isinstance(value, list):
+        texts: list[str] = []
+        for item in value:
+            texts.extend(_list_texts(item))
+        return texts
+    return []
+
+
+def _category_ids(value: Any) -> list[int]:
+    if value is None:
+        return []
+    if isinstance(value, dict):
+        values = value.get("categoryIds") or value.get("category_ids") or value.get("ids") or value.get("id")
+        return _category_ids(values)
+    if isinstance(value, list):
+        ids: list[int] = []
+        for item in value:
+            parsed = _int_from_value(item)
+            if parsed is not None:
+                ids.append(parsed)
+        return ids
+    parsed = _int_from_value(value)
+    return [parsed] if parsed is not None else []
+
+
+def _entities(value: Any) -> list[dict[str, Any]]:
+    if value is None:
+        return []
+    if isinstance(value, dict):
+        entity = {
+            key: item
+            for key, item in value.items()
+            if key in {"id", "mid", "name", "title", "type", "description"}
+        }
+        if entity:
+            return [entity]
+        return []
+    if isinstance(value, list):
+        entities: list[dict[str, Any]] = []
+        for item in value:
+            entities.extend(_entities(item))
+        return entities
+    return []
+
+
+def normalize_google_trends_candidate(
+    candidate: dict[str, Any],
+    *,
+    region: str,
+    captured_at: str,
+) -> dict[str, Any] | None:
+    keyword = _text_from_value(_first_present(candidate, KEYWORD_KEYS))
+    if not keyword:
+        return None
+
+    has_trend_evidence = any(
+        _first_present(candidate, keys) is not None
+        for keys in (START_KEYS, END_KEYS, SEARCH_VOLUME_KEYS)
+    ) or any(
+        key in candidate
+        for key in (
+            "score",
+            "related_queries",
+            "relatedQueries",
+            "relatedSearches",
+            "category_ids",
+            "categoryIds",
+            "categories",
+            "category",
+            "entities",
+            "entity",
+        )
+    )
+    if not has_trend_evidence:
+        return None
+
+    related_value = (
+        candidate.get("related_queries")
+        or candidate.get("relatedQueries")
+        or candidate.get("queries")
+        or candidate.get("relatedSearches")
+    )
+    category_value = (
+        candidate.get("category_ids")
+        or candidate.get("categoryIds")
+        or candidate.get("categories")
+        or candidate.get("category")
+    )
+    entity_value = candidate.get("entities") or candidate.get("entity")
+
+    return {
+        "keyword": keyword,
+        "region": region,
+        "started_at_unix": _int_from_value(_first_present(candidate, START_KEYS)),
+        "ended_at_unix": _int_from_value(_first_present(candidate, END_KEYS)),
+        "search_volume": _text_from_value(_first_present(candidate, SEARCH_VOLUME_KEYS)),
+        "score": _int_from_value(candidate.get("score")),
+        "related_queries": _list_texts(related_value),
+        "category_ids": _category_ids(category_value),
+        "entities": _entities(entity_value),
+        "normalized_keyword": re.sub(r"\s+", " ", keyword).strip().lower(),
+        "captured_at": captured_at,
+    }
+
+
+def parse_i0ofe_trends_from_text(
+    text: str,
+    *,
+    region: str,
+    captured_at: str | None = None,
+) -> list[dict[str, Any]]:
+    captured_at = captured_at or iso_now()
+    parsed_roots: list[Any] = []
+    for fragment in _candidate_json_fragments(text):
+        try:
+            root = _json_loads_best_effort(fragment)
+        except Exception:
+            continue
+        parsed_roots.append(root)
+        parsed_roots.extend(_extract_json_string_payloads(root))
+
+    trends: list[dict[str, Any]] = []
+    seen_keywords: set[str] = set()
+    for root in parsed_roots:
+        for value in _walk_values(root):
+            if not isinstance(value, dict) or not _looks_like_trend_object(value):
+                continue
+            normalized = normalize_google_trends_candidate(
+                value,
+                region=region,
+                captured_at=captured_at,
+            )
+            if normalized is None:
+                continue
+            dedupe_key = normalized["normalized_keyword"]
+            if dedupe_key in seen_keywords:
+                continue
+            seen_keywords.add(dedupe_key)
+            trends.append(normalized)
+    return trends
 
 
 def build_capture_dir(region: str, capture_root: Path = DEFAULT_CAPTURE_ROOT) -> Path:
