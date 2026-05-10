@@ -68,6 +68,30 @@ def test_i0ofe_parser_output() -> None:
     assert trends[0]["captured_at"]
 
 
+def test_i0ofe_parser_real_response_004_shape() -> None:
+    text = Path("tests/fixtures/response_004.txt").read_text(encoding="utf-8")
+
+    trends = parse_i0ofe_trends_from_text(text, region="IN", captured_at="2026-05-10T00:00:00+00:00")
+
+    assert len(trends) == 2
+    assert trends[0]["keyword"] == "gujarat titans vs rajasthan royals match scorecard"
+    assert trends[0]["region"] == "IN"
+    assert trends[0]["started_at_unix"] == 1778333400
+    assert trends[0]["ended_at_unix"] is None
+    assert trends[0]["search_volume"] == 1000000
+    assert trends[0]["score"] == 1000
+    assert trends[0]["related_queries"] == ["gujarat titans vs rajasthan royals match scorecard", "rr gt"]
+    assert trends[0]["category_ids"] == [17]
+    assert trends[0]["entities"] == [
+        {"id": 4581206503, "language": "en", "region": "IN"},
+        {"id": 4591833858, "language": "en", "region": "IN"},
+    ]
+    assert trends[0]["normalized_keyword"] == "gujarat titans vs rajasthan royals match scorecard"
+    assert trends[0]["captured_at"] == "2026-05-10T00:00:00+00:00"
+    assert trends[1]["keyword"] == "mothers day quotes"
+    assert trends[1]["ended_at_unix"] == 1778341800
+
+
 def test_normalized_json_output() -> None:
     root = Path("data/test_global_normalized") / uuid4().hex
     capture_dir = root / "captured" / "IN" / "20260510T000000Z"
@@ -81,7 +105,8 @@ def test_normalized_json_output() -> None:
     )
 
     written = json.loads(normalized_path.read_text(encoding="utf-8"))
-    assert normalized_path.name == "20260510T000000Z.json"
+    assert normalized_path.name == "latest.json"
+    assert (normalized_path.parent / "20260510T000000Z.json").exists()
     assert trends[0]["keyword"] == "JSON Trend"
     assert written[0]["normalized_keyword"] == "json trend"
 

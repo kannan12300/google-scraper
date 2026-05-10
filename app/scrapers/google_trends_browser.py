@@ -197,6 +197,19 @@ def _json_loads_best_effort(text: str) -> Any:
     return json.loads(strip_xssi_prefix(text))
 
 
+def _json_loads_first_value(text: str) -> Any:
+    value, _ = json.JSONDecoder().raw_decode(text.strip())
+    return value
+
+
+def strip_google_batchexecute_metadata(text: str) -> str:
+    cleaned = strip_xssi_prefix(text).strip()
+    lines = [line for line in cleaned.splitlines() if line.strip()]
+    if lines and lines[0].strip().isdigit():
+        lines = lines[1:]
+    return "\n".join(lines).strip()
+
+
 def _walk_values(value: Any) -> list[Any]:
     values: list[Any] = []
     seen: set[int] = set()
@@ -320,6 +333,33 @@ def _category_ids(value: Any) -> list[int]:
     return [parsed] if parsed is not None else []
 
 
+def _timestamp_from_row_value(value: Any) -> int | None:
+    if isinstance(value, list) and value:
+        return _int_from_value(value[0])
+    return _int_from_value(value)
+
+
+def _entities_from_i0ofe_row(value: Any) -> list[dict[str, Any]]:
+    if not isinstance(value, list):
+        return _entities(value)
+
+    entities: list[dict[str, Any]] = []
+    for item in value:
+        if isinstance(item, list):
+            entity: dict[str, Any] = {}
+            if len(item) > 0:
+                entity["id"] = item[0]
+            if len(item) > 1:
+                entity["language"] = item[1]
+            if len(item) > 2:
+                entity["region"] = item[2]
+            if entity:
+                entities.append(entity)
+        elif isinstance(item, dict):
+            entities.extend(_entities(item))
+    return entities
+
+
 def _entities(value: Any) -> list[dict[str, Any]]:
     if value is None:
         return []
@@ -338,6 +378,91 @@ def _entities(value: Any) -> list[dict[str, Any]]:
             entities.extend(_entities(item))
         return entities
     return []
+
+
+def _looks_like_i0ofe_trend_row(row: Any) -> bool:
+    if not isinstance(row, list) or len(row) < 13:
+        return False
+    return (
+        isinstance(row[0], str)
+        and isinstance(row[2], str)
+        and isinstance(row[3], list)
+        and (row[4] is None or isinstance(row[4], list))
+    )
+
+
+def normalize_i0ofe_trend_row(
+    row: list[Any],
+    *,
+    fallback_region: str,
+    captured_at: str,
+) -> dict[str, Any] | None:
+    if not _looks_like_i0ofe_trend_row(row):
+        return None
+
+    keyword = _text_from_value(row[0])
+    if not keyword:
+        return None
+
+    normalized_keyword = _text_from_value(row[12]) or re.sub(r"\s+", " ", keyword).strip().lower()
+    return {
+        "keyword": keyword,
+        "region": _text_from_value(row[2]) or fallback_region,
+        "started_at_unix": _timestamp_from_row_value(row[3]),
+        "ended_at_unix": _timestamp_from_row_value(row[4]),
+        "search_volume": _int_from_value(row[6]),
+        "score": _int_from_value(row[8]),
+        "related_queries": _list_texts(row[9]),
+        "category_ids": _category_ids(row[10]),
+        "entities": _entities_from_i0ofe_row(row[11]),
+        "normalized_keyword": re.sub(r"\s+", " ", normalized_keyword).strip().lower(),
+        "captured_at": captured_at,
+    }
+
+
+def _find_i0ofe_rpc_payloads(outer: Any) -> list[Any]:
+    payloads: list[Any] = []
+    for value in _walk_values(outer):
+        if not isinstance(value, list) or len(value) < 3:
+            continue
+        if value[0] == "wrb.fr" and value[1] == "i0OFE" and isinstance(value[2], str):
+            try:
+                payloads.append(json.loads(value[2]))
+            except Exception:
+                continue
+    return payloads
+
+
+def _parse_wrb_i0ofe_trends(
+    text: str,
+    *,
+    region: str,
+    captured_at: str,
+) -> list[dict[str, Any]]:
+    try:
+        outer = _json_loads_first_value(strip_google_batchexecute_metadata(text))
+    except Exception:
+        return []
+
+    trends: list[dict[str, Any]] = []
+    seen_keywords: set[str] = set()
+    for payload in _find_i0ofe_rpc_payloads(outer):
+        for value in _walk_values(payload):
+            if not _looks_like_i0ofe_trend_row(value):
+                continue
+            normalized = normalize_i0ofe_trend_row(
+                value,
+                fallback_region=region,
+                captured_at=captured_at,
+            )
+            if normalized is None:
+                continue
+            dedupe_key = normalized["normalized_keyword"]
+            if dedupe_key in seen_keywords:
+                continue
+            seen_keywords.add(dedupe_key)
+            trends.append(normalized)
+    return trends
 
 
 def normalize_google_trends_candidate(
@@ -407,6 +532,10 @@ def parse_i0ofe_trends_from_text(
     captured_at: str | None = None,
 ) -> list[dict[str, Any]]:
     captured_at = captured_at or iso_now()
+    wrb_trends = _parse_wrb_i0ofe_trends(text, region=region, captured_at=captured_at)
+    if wrb_trends:
+        return wrb_trends
+
     parsed_roots: list[Any] = []
     for fragment in _candidate_json_fragments(text):
         try:

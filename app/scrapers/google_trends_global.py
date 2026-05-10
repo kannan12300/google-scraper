@@ -115,9 +115,12 @@ def normalize_capture_dir(
     normalized_dir = normalized_root / region
     normalized_dir.mkdir(parents=True, exist_ok=True)
     timestamp = capture_dir.name
-    normalized_path = normalized_dir / f"{timestamp}.json"
-    normalized_path.write_text(json.dumps(trends, indent=2, ensure_ascii=False), encoding="utf-8")
-    return normalized_path, trends
+    timestamped_path = normalized_dir / f"{timestamp}.json"
+    latest_path = normalized_dir / "latest.json"
+    payload = json.dumps(trends, indent=2, ensure_ascii=False)
+    timestamped_path.write_text(payload, encoding="utf-8")
+    latest_path.write_text(payload, encoding="utf-8")
+    return latest_path, trends
 
 
 async def collect_google_trends_global(
