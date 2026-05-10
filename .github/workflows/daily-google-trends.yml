@@ -42,4 +42,5 @@ jobs:
         run: python -m app.cli build-google-trends-all
 
       - name: Publish data repo
-        run: python -m app.cli publish-trends-data --push --message "data: update Google Trends"
+        run: |
+          python -m app.cli publish-trends-data --push --message "data: update Google Trends"
