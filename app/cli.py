@@ -20,22 +20,35 @@ def build_parser() -> argparse.ArgumentParser:
         default="IN",
         help="Google Trends geo region code, for example IN or US.",
     )
+    trends_browser.add_argument(
+        "--agent",
+        choices=("none", "browser_use"),
+        default=None,
+        help="Optional recovery agent. Defaults to env configuration and is disabled unless requested.",
+    )
 
     return parser
 
 
 async def _run_async(args: argparse.Namespace) -> int:
     if args.command == "collect-google-trends-browser":
-        result = await collect_google_trends_browser(region=args.region)
+        result = await collect_google_trends_browser(region=args.region, agent_mode=args.agent)
 
         print(f"Opened page URL: {result.page_url}")
         print(f"Capture folder path: {result.capture_dir}")
         print(f"Total responses seen: {result.total_responses_seen}")
         print(f"Useful responses saved: {result.useful_responses_saved}")
+        print(f"i0OFE payload found: {result.i0ofe_payload_found}")
+        print(f"Page failed to load: {result.page_failed_to_load}")
+        print(f"Recovery attempted: {result.recovery_attempted}")
         print("Useful response URLs:")
         for url in result.useful_response_urls:
             print(f"- {url}")
         print(f"Parser extracted count: {result.parser_extracted_count}")
+        if result.recovery_actions:
+            print("Recovery actions:")
+            for action in result.recovery_actions:
+                print(f"- {action}")
 
         if result.errors:
             print("Errors:")

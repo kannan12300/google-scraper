@@ -3,14 +3,19 @@ from __future__ import annotations
 import asyncio
 import json
 import os
-from dataclasses import dataclass
+import random
+from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
+from app.agents.base_browser_agent import BaseBrowserAgent, BrowserRecoveryResult
+from app.agents.browser_use_agent import BrowserUseRecoveryAgent
+
 
 GOOGLE_TRENDS_SOURCE = "google_trends_browser"
 DEFAULT_CAPTURE_ROOT = Path("data/google_trends_captured")
+DEFAULT_USER_DATA_DIR = Path("data/google_trends_browser_profile")
 PAGE_URL_TEMPLATE = "https://trends.google.com/trending?geo={region}"
 REALISTIC_USER_AGENT = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
@@ -26,6 +31,8 @@ USEFUL_MARKERS = (
     "entity",
     "rankedList",
     "default",
+    "batchexecute",
+    "i0OFE",
 )
 TREND_OBJECT_KEYS = {
     "title",
@@ -59,7 +66,26 @@ class GoogleTrendsBrowserResult:
     useful_responses_saved: int
     useful_response_urls: list[str]
     parser_extracted_count: int
+    i0ofe_payload_found: bool
+    page_failed_to_load: bool
+    recovery_attempted: bool
+    recovery_actions: list[str]
     errors: list[str]
+
+
+@dataclass(frozen=True)
+class AgentSettings:
+    mode: str = "none"
+    enabled: bool = False
+
+
+@dataclass
+class CaptureState:
+    total_responses_seen: int = 0
+    page_failed_to_load: bool = False
+    captured_responses: list[CapturedResponse] = field(default_factory=list)
+    useful_payloads: list[tuple[CapturedResponse, str]] = field(default_factory=list)
+    errors: list[str] = field(default_factory=list)
 
 
 def utc_timestamp() -> str:
@@ -76,9 +102,28 @@ def parse_bool_env(value: str | None, default: bool) -> bool:
     return value.strip().lower() in {"1", "true", "yes", "y", "on"}
 
 
+def resolve_agent_settings(agent_mode: str | None = None) -> AgentSettings:
+    env_mode = os.getenv("GOOGLE_TRENDS_AGENT_MODE", "none").strip().lower()
+    requested_mode = (agent_mode or env_mode or "none").strip().lower()
+    if requested_mode not in {"none", "browser_use"}:
+        requested_mode = "none"
+
+    env_enabled = parse_bool_env(os.getenv("GOOGLE_TRENDS_AGENT_ENABLED"), default=False)
+    enabled = requested_mode != "none" and (env_enabled or agent_mode is not None)
+    return AgentSettings(mode=requested_mode, enabled=enabled)
+
+
 def is_useful_google_trends_response(text: str) -> bool:
     lowered = text.lower()
     return any(marker.lower() in lowered for marker in USEFUL_MARKERS)
+
+
+def has_i0ofe_payload(text: str) -> bool:
+    return "i0ofe" in text.lower()
+
+
+def captured_i0ofe_payload_found(useful_payloads: list[tuple[CapturedResponse, str]]) -> bool:
+    return any(has_i0ofe_payload(body) for _, body in useful_payloads)
 
 
 def strip_xssi_prefix(text: str) -> str:
@@ -159,6 +204,11 @@ def write_manifest(
     useful_responses_saved: int,
     captured_responses: list[CapturedResponse],
     errors: list[str],
+    i0ofe_payload_found: bool = False,
+    page_failed_to_load: bool = False,
+    agent_mode: str = "none",
+    recovery_attempted: bool = False,
+    recovery_actions: list[str] | None = None,
 ) -> Path:
     capture_dir.mkdir(parents=True, exist_ok=True)
     manifest = {
@@ -168,6 +218,11 @@ def write_manifest(
         "finished_at": finished_at,
         "total_responses_seen": total_responses_seen,
         "useful_responses_saved": useful_responses_saved,
+        "i0ofe_payload_found": i0ofe_payload_found,
+        "page_failed_to_load": page_failed_to_load,
+        "agent_mode": agent_mode,
+        "recovery_attempted": recovery_attempted,
+        "recovery_actions": recovery_actions or [],
         "captured_responses": [
             {
                 "url": response.url,
@@ -234,162 +289,279 @@ async def _save_to_database_if_available(
             pass
 
 
-async def collect_google_trends_browser(
-    *,
-    region: str = "IN",
-    capture_root: Path = DEFAULT_CAPTURE_ROOT,
-) -> GoogleTrendsBrowserResult:
-    from playwright.async_api import async_playwright
+class HybridGoogleTrendsCollector:
+    def __init__(
+        self,
+        *,
+        region: str = "IN",
+        capture_root: Path = DEFAULT_CAPTURE_ROOT,
+        agent_mode: str | None = None,
+        agent: BaseBrowserAgent | None = None,
+    ) -> None:
+        self.region = region.strip().upper() or "IN"
+        self.page_url = PAGE_URL_TEMPLATE.format(region=self.region)
+        self.capture_dir = build_capture_dir(self.region, capture_root)
+        self.agent_settings = resolve_agent_settings(agent_mode)
+        self.agent = agent or self._build_agent()
 
-    normalized_region = region.strip().upper() or "IN"
-    page_url = PAGE_URL_TEMPLATE.format(region=normalized_region)
-    capture_dir = build_capture_dir(normalized_region, capture_root)
-    started_at = iso_now()
-    errors: list[str] = []
-    captured_responses: list[CapturedResponse] = []
-    useful_payloads: list[tuple[CapturedResponse, str]] = []
-    response_tasks: set[asyncio.Task[None]] = set()
-    total_responses_seen = 0
+    def _build_agent(self) -> BaseBrowserAgent | None:
+        if self.agent_settings.enabled and self.agent_settings.mode == "browser_use":
+            return BrowserUseRecoveryAgent()
+        return None
 
-    browser = None
-    context = None
+    async def collect(self) -> GoogleTrendsBrowserResult:
+        from playwright.async_api import async_playwright
 
-    async def handle_response(response: Any) -> None:
-        nonlocal total_responses_seen
-        total_responses_seen += 1
+        started_at = iso_now()
+        state = CaptureState()
+        response_tasks: set[asyncio.Task[None]] = set()
+        recovery_result = BrowserRecoveryResult(
+            attempted=False,
+            recovered=False,
+            reason="not_requested",
+        )
+        browser = None
+        context = None
 
-        url = getattr(response, "url", "")
-        if "trends.google.com" not in url:
-            return
+        def log(message: str) -> None:
+            state.errors.append(message)
 
-        status = getattr(response, "status", None)
-        content_type = None
-        try:
-            content_type = response.headers.get("content-type")
-        except Exception as exc:
-            errors.append(f"Could not read response headers for {url}: {exc}")
+        async def handle_response(response: Any) -> None:
+            state.total_responses_seen += 1
 
-        body = ""
-        body_error = None
-        try:
-            body = await asyncio.wait_for(response.text(), timeout=10)
-        except Exception as exc:
-            body_error = str(exc)
-            errors.append(f"Could not read response body for {url}: {exc}")
+            url = getattr(response, "url", "")
+            if "trends.google.com" not in url:
+                return
 
-        filename = None
-        if body and is_useful_google_trends_response(body):
-            filename = f"response_{len(useful_payloads) + 1:03d}.txt"
+            status = getattr(response, "status", None)
+            content_type = None
             try:
-                (capture_dir / filename).write_text(body, encoding="utf-8")
+                content_type = response.headers.get("content-type")
             except Exception as exc:
-                errors.append(f"Could not save {filename} for {url}: {exc}")
-                filename = None
-            else:
-                captured = CapturedResponse(
+                state.errors.append(f"[PLAYWRIGHT_CAPTURE] Could not read response headers for {url}: {exc}")
+
+            body = ""
+            body_error = None
+            try:
+                body = await asyncio.wait_for(response.text(), timeout=10)
+            except Exception as exc:
+                body_error = str(exc)
+                state.errors.append(f"[PLAYWRIGHT_CAPTURE] Could not read response body for {url}: {exc}")
+
+            filename = None
+            if body and is_useful_google_trends_response(body):
+                filename = f"response_{len(state.useful_payloads) + 1:03d}.txt"
+                try:
+                    (self.capture_dir / filename).write_text(body, encoding="utf-8")
+                except Exception as exc:
+                    state.errors.append(f"[PLAYWRIGHT_CAPTURE] Could not save {filename} for {url}: {exc}")
+                    filename = None
+                else:
+                    captured = CapturedResponse(
+                        url=url,
+                        status=status,
+                        content_type=content_type,
+                        filename=filename,
+                        error=body_error,
+                    )
+                    state.captured_responses.append(captured)
+                    state.useful_payloads.append((captured, body))
+                    return
+
+            state.captured_responses.append(
+                CapturedResponse(
                     url=url,
                     status=status,
                     content_type=content_type,
                     filename=filename,
                     error=body_error,
                 )
-                captured_responses.append(captured)
-                useful_payloads.append((captured, body))
-                return
-
-        captured_responses.append(
-            CapturedResponse(
-                url=url,
-                status=status,
-                content_type=content_type,
-                filename=filename,
-                error=body_error,
             )
+
+        def response_listener(response: Any) -> None:
+            task = asyncio.create_task(handle_response(response))
+            response_tasks.add(task)
+            task.add_done_callback(response_tasks.discard)
+
+        try:
+            self.capture_dir.mkdir(parents=True, exist_ok=True)
+            async with async_playwright() as playwright:
+                headless = parse_bool_env(os.getenv("GOOGLE_TRENDS_HEADLESS"), default=False)
+                use_persistent_context = parse_bool_env(
+                    os.getenv("GOOGLE_TRENDS_PERSISTENT_CONTEXT"),
+                    default=False,
+                )
+
+                if use_persistent_context:
+                    context = await playwright.chromium.launch_persistent_context(
+                        user_data_dir=str(DEFAULT_USER_DATA_DIR),
+                        headless=headless,
+                        user_agent=REALISTIC_USER_AGENT,
+                        viewport=self._random_viewport(),
+                        locale="en-US",
+                        timezone_id="Asia/Kolkata",
+                        timeout=30_000,
+                    )
+                else:
+                    browser = await playwright.chromium.launch(headless=headless, timeout=30_000)
+                    context = await browser.new_context(
+                        user_agent=REALISTIC_USER_AGENT,
+                        viewport=self._random_viewport(),
+                        locale="en-US",
+                        timezone_id="Asia/Kolkata",
+                        storage_state=self._storage_state_path(),
+                    )
+
+                page = await context.new_page()
+                page.set_default_timeout(30_000)
+                page.on("response", response_listener)
+
+                await self._run_primary_capture(page, state)
+                await self._drain_responses(response_tasks)
+
+                recovery_reason = self._recovery_reason(state)
+                if recovery_reason:
+                    if self.agent is not None:
+                        recovery_result = await self.agent.recover(
+                            page=page,
+                            page_url=self.page_url,
+                            reason=recovery_reason,
+                        )
+                        state.errors.extend(recovery_result.actions)
+                        state.errors.extend(recovery_result.errors)
+                        await self._wait_after_recovery(page, state)
+                        await self._drain_responses(response_tasks)
+                    else:
+                        log(f"[RECOVERY_MODE] skipped; agent disabled; reason={recovery_reason}")
+        except Exception as exc:
+            state.errors.append(f"[PLAYWRIGHT_CAPTURE] Browser capture failed: {exc}")
+        finally:
+            await self._drain_responses(response_tasks)
+            if context is not None:
+                try:
+                    await context.close()
+                except Exception as exc:
+                    state.errors.append(f"[PLAYWRIGHT_CAPTURE] Context close failed: {exc}")
+            if browser is not None:
+                try:
+                    await browser.close()
+                except Exception as exc:
+                    state.errors.append(f"[PLAYWRIGHT_CAPTURE] Browser close failed: {exc}")
+
+        parser_extracted_count = 0
+        for _, body in state.useful_payloads:
+            parser_extracted_count += len(parse_captured_google_trends_payload(body))
+        state.errors.append(f"[PARSER] extracted_count={parser_extracted_count}")
+
+        i0ofe_payload_found = captured_i0ofe_payload_found(state.useful_payloads)
+        status = "success" if state.useful_payloads else "failed"
+        await _save_to_database_if_available(
+            region=self.region,
+            status=status,
+            useful_payloads=state.useful_payloads,
+            errors=state.errors,
         )
 
-    def response_listener(response: Any) -> None:
-        task = asyncio.create_task(handle_response(response))
-        response_tasks.add(task)
-        task.add_done_callback(response_tasks.discard)
+        recovery_actions = recovery_result.actions + recovery_result.errors
+        write_manifest(
+            capture_dir=self.capture_dir,
+            region=self.region,
+            page_url=self.page_url,
+            started_at=started_at,
+            finished_at=iso_now(),
+            total_responses_seen=state.total_responses_seen,
+            useful_responses_saved=len(state.useful_payloads),
+            captured_responses=state.captured_responses,
+            errors=state.errors,
+            i0ofe_payload_found=i0ofe_payload_found,
+            page_failed_to_load=state.page_failed_to_load,
+            agent_mode=self.agent_settings.mode if self.agent_settings.enabled else "none",
+            recovery_attempted=recovery_result.attempted,
+            recovery_actions=recovery_actions,
+        )
 
-    try:
-        capture_dir.mkdir(parents=True, exist_ok=True)
-        async with async_playwright() as playwright:
-            headless = parse_bool_env(os.getenv("GOOGLE_TRENDS_HEADLESS"), default=False)
-            browser = await playwright.chromium.launch(headless=headless, timeout=30_000)
-            context = await browser.new_context(
-                user_agent=REALISTIC_USER_AGENT,
-                viewport={"width": 1366, "height": 768},
-                locale="en-US",
-                timezone_id="Asia/Kolkata",
-            )
-            page = await context.new_page()
-            page.set_default_timeout(30_000)
-            page.on("response", response_listener)
+        return GoogleTrendsBrowserResult(
+            region=self.region,
+            page_url=self.page_url,
+            capture_dir=self.capture_dir,
+            total_responses_seen=state.total_responses_seen,
+            useful_responses_saved=len(state.useful_payloads),
+            useful_response_urls=[captured.url for captured, _ in state.useful_payloads],
+            parser_extracted_count=parser_extracted_count,
+            i0ofe_payload_found=i0ofe_payload_found,
+            page_failed_to_load=state.page_failed_to_load,
+            recovery_attempted=recovery_result.attempted,
+            recovery_actions=recovery_actions,
+            errors=state.errors,
+        )
 
+    async def _run_primary_capture(self, page: Any, state: CaptureState) -> None:
+        state.errors.append(f"[PLAYWRIGHT_CAPTURE] opening {self.page_url}")
+        try:
+            await page.goto(self.page_url, wait_until="load", timeout=60_000)
+        except Exception as exc:
+            state.page_failed_to_load = True
+            state.errors.append(f"[PLAYWRIGHT_CAPTURE] Page load error for {self.page_url}: {exc}")
+
+        await self._random_wait(page, 12_000, 17_000)
+        await self._random_scroll(page, state)
+        await self._random_wait(page, 8_000, 12_000)
+
+    async def _wait_after_recovery(self, page: Any, state: CaptureState) -> None:
+        state.errors.append("[RECOVERY_MODE] returned control to Playwright capture")
+        await self._random_wait(page, 8_000, 12_000)
+        await self._random_scroll(page, state)
+        await self._random_wait(page, 6_000, 10_000)
+
+    async def _random_wait(self, page: Any, min_ms: int, max_ms: int) -> None:
+        await page.wait_for_timeout(random.randint(min_ms, max_ms))
+
+    async def _random_scroll(self, page: Any, state: CaptureState) -> None:
+        for _ in range(random.randint(5, 8)):
+            scroll_y = random.randint(280, 760)
             try:
-                await page.goto(page_url, wait_until="load", timeout=60_000)
+                await page.mouse.wheel(0, scroll_y)
             except Exception as exc:
-                errors.append(f"Page load error for {page_url}: {exc}")
+                state.errors.append(f"[PLAYWRIGHT_CAPTURE] Scroll error: {exc}")
+                break
+            await page.wait_for_timeout(random.randint(650, 1400))
 
-            await page.wait_for_timeout(15_000)
-            for scroll_y in (350, 700, 1050, 1400, 1800, 2200):
-                try:
-                    await page.mouse.wheel(0, scroll_y)
-                except Exception as exc:
-                    errors.append(f"Scroll error: {exc}")
-                    break
-                await page.wait_for_timeout(900)
-            await page.wait_for_timeout(10_000)
-            if response_tasks:
-                await asyncio.gather(*response_tasks, return_exceptions=True)
-    except Exception as exc:
-        errors.append(f"Browser capture failed: {exc}")
-    finally:
+    async def _drain_responses(self, response_tasks: set[asyncio.Task[None]]) -> None:
         if response_tasks:
             await asyncio.gather(*response_tasks, return_exceptions=True)
-        if context is not None:
-            try:
-                await context.close()
-            except Exception as exc:
-                errors.append(f"Context close failed: {exc}")
-        if browser is not None:
-            try:
-                await browser.close()
-            except Exception as exc:
-                errors.append(f"Browser close failed: {exc}")
 
-    parser_extracted_count = 0
-    for _, body in useful_payloads:
-        parser_extracted_count += len(parse_captured_google_trends_payload(body))
+    def _recovery_reason(self, state: CaptureState) -> str | None:
+        if state.useful_payloads == []:
+            return "useful_responses_saved == 0"
+        if not captured_i0ofe_payload_found(state.useful_payloads):
+            return "no i0OFE payload found"
+        if state.page_failed_to_load:
+            return "Trends page failed to load"
+        return None
 
-    status = "success" if useful_payloads else "failed"
-    await _save_to_database_if_available(
-        region=normalized_region,
-        status=status,
-        useful_payloads=useful_payloads,
-        errors=errors,
+    def _random_viewport(self) -> dict[str, int]:
+        return {
+            "width": random.choice([1280, 1366, 1440]),
+            "height": random.choice([720, 768, 820, 900]),
+        }
+
+    def _storage_state_path(self) -> str | None:
+        path = os.getenv("GOOGLE_TRENDS_STORAGE_STATE")
+        if not path:
+            return None
+        candidate = Path(path)
+        return str(candidate) if candidate.exists() else None
+
+
+async def collect_google_trends_browser(
+    *,
+    region: str = "IN",
+    capture_root: Path = DEFAULT_CAPTURE_ROOT,
+    agent_mode: str | None = None,
+) -> GoogleTrendsBrowserResult:
+    collector = HybridGoogleTrendsCollector(
+        region=region,
+        capture_root=capture_root,
+        agent_mode=agent_mode,
     )
-
-    write_manifest(
-        capture_dir=capture_dir,
-        region=normalized_region,
-        page_url=page_url,
-        started_at=started_at,
-        finished_at=iso_now(),
-        total_responses_seen=total_responses_seen,
-        useful_responses_saved=len(useful_payloads),
-        captured_responses=captured_responses,
-        errors=errors,
-    )
-
-    return GoogleTrendsBrowserResult(
-        region=normalized_region,
-        page_url=page_url,
-        capture_dir=capture_dir,
-        total_responses_seen=total_responses_seen,
-        useful_responses_saved=len(useful_payloads),
-        useful_response_urls=[captured.url for captured, _ in useful_payloads],
-        parser_extracted_count=parser_extracted_count,
-        errors=errors,
-    )
+    return await collector.collect()

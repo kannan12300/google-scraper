@@ -28,3 +28,51 @@ Captured useful responses are saved under:
 ```text
 data/google_trends_captured/{region}/{timestamp}/
 ```
+
+## Hybrid Recovery Architecture
+
+```text
+Primary path
+Playwright Chromium
+  -> trends.google.com network responses
+  -> batchexecute RPC payload capture
+  -> i0OFE / trend-like payload detection
+  -> raw response files + manifest
+  -> best-effort parser
+
+Fallback path
+Normal capture fails or finds no i0OFE payload
+  -> Browser Use recovery layer
+  -> reopen / consent / retry / natural scroll
+  -> return control to Playwright network interception
+```
+
+Playwright network interception remains the primary extraction system because direct response payloads are faster, cheaper, and more reliable than visual extraction. Browser Use is an augmentation layer only: it helps recover navigation, consent, empty pages, and retry flows, then hands control back to the existing response capture pipeline.
+
+Browser Use is disabled by default:
+
+```bash
+python -m app.cli collect-google-trends-browser --region IN
+```
+
+Enable the recovery layer explicitly from the CLI:
+
+```bash
+python -m app.cli collect-google-trends-browser --region IN --agent browser_use
+```
+
+Or through environment variables:
+
+```bash
+GOOGLE_TRENDS_AGENT_ENABLED=true GOOGLE_TRENDS_AGENT_MODE=browser_use python -m app.cli collect-google-trends-browser --region IN
+```
+
+Additional browser resilience options:
+
+```bash
+GOOGLE_TRENDS_HEADLESS=true
+GOOGLE_TRENDS_PERSISTENT_CONTEXT=true
+GOOGLE_TRENDS_STORAGE_STATE=data/google_trends_storage_state.json
+```
+
+The Browser Use layer must not parse screenshots, visually extract trend text, or replace the network capture/parser pipeline. Normal operation does not require an OpenAI API key.
